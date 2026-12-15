@@ -1,0 +1,105 @@
+"""FastAPI 서버: GET /api/themes 와 web/ 정적 파일.
+
+실행: python -m kmf  (127.0.0.1:8000, 루프백에만 바인딩)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from datetime import datetime
+from typing import Callable
+
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from .aggregator import KST, FlowAggregator, NotReady
+from .config import Settings, load_settings
+
+log = logging.getLogger(__name__)
+
+
+class State:
+    agg: FlowAggregator | None = None
+    clock: Callable[[], datetime] = staticmethod(lambda: datetime.now(KST))
+    status: str = "수집기 시작 중"
+
+
+async def _start_kiwoom(settings: Settings, state: State, stop: asyncio.Event) -> None:
+    from .kiwoom import KiwoomRest, load_themes
+    from .realtime import run_stream
+
+    if not settings.appkey or not settings.secretkey:
+        state.status = "KIWOOM_APPKEY / KIWOOM_SECRETKEY가 설정되지 않았습니다"
+        return
+    rest = KiwoomRest(settings.rest_base, settings.appkey, settings.secretkey)
+    try:
+        themes, changes = await load_themes(rest, settings.theme_limit, settings.max_items)
+        if not themes:
+            state.status = "테마를 불러오지 못했습니다"
+            return
+        agg = FlowAggregator(themes, datetime.now(KST), settings.amount_unit_won)
+        for code, change in changes.items():
+            agg.seed_change(code, change)
+        state.agg = agg
+        state.status = "수집 중"
+        await run_stream(settings.ws_url, rest, agg, stop)
+    except Exception as e:
+        state.status = f"수집기 오류: {type(e).__name__}"
+        log.exception("수집기 중단")
+    finally:
+        await rest.aclose()
+
+
+def create_app(settings: Settings | None = None, state: State | None = None, start_source: bool = True) -> FastAPI:
+    settings = settings or load_settings()
+    state = state or State()
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: FastAPI):
+        stop = asyncio.Event()
+        task = None
+        if start_source and settings.source == "kiwoom":
+            task = asyncio.create_task(_start_kiwoom(settings, state, stop))
+        elif start_source:
+            from .synthetic import SyntheticClock, SyntheticFeed
+
+            feed = SyntheticFeed(SyntheticClock())
+            state.agg, state.clock, state.status = feed.agg, feed.clock, "합성 데이터"
+            task = asyncio.create_task(feed.run(stop))
+        yield
+        stop.set()
+        if task:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+    app = FastAPI(title="KR Market Flow", lifespan=lifespan, docs_url=None, redoc_url=None)
+    app.state.kmf = state
+
+    @app.get("/api/themes")
+    def themes():
+        if state.agg is None:
+            return JSONResponse({"detail": state.status}, status_code=503, headers={"Cache-Control": "no-store"})
+        try:
+            body = state.agg.snapshot(state.clock())
+        except NotReady as e:
+            return JSONResponse({"detail": str(e)}, status_code=503, headers={"Cache-Control": "no-store"})
+        return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/health")
+    def health():
+        return {"source": settings.source, "status": state.status}
+
+    if settings.web_dir.is_dir():
+        app.mount("/", StaticFiles(directory=settings.web_dir, html=True), name="web")
+    return app
+
+
+def main() -> None:
+    import uvicorn
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    uvicorn.run(create_app(), host="127.0.0.1", port=8000, log_level="info")
