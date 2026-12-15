@@ -59,7 +59,7 @@ class _Stock:
     cum: float | None = None  # 지금까지 본 가장 큰 누적거래대금(원)
     rebase: bool = False  # 재접속 뒤 다음 증가분은 버리고 기준점만 옮긴다
     change: float | None = None  # 정규장 최근 체결 기준 등락률(%)
-    change_ts: datetime | None = None  # change를 정한 체결 시각. None이면 REST 초깃값
+    change_key: tuple[datetime, float] | None = None  # change를 정한 체결의 (시각, 누적거래대금). None이면 REST 초깃값
     buckets: dict[int, float] = field(default_factory=dict)  # 구간 번호 -> 거래대금(원)
 
 
@@ -123,8 +123,12 @@ class FlowAggregator:
             return f"실시간 수신 끊김, 재접속 중 ({_hm(self.down_since)}부터)"
 
     # ---- 데이터 ----
-    def seed_change(self, code: str, change: float) -> None:
-        """REST 조회(ka90002)로 받은 등락률을 초깃값으로 넣는다. 실시간 체결이 오면 덮어쓴다."""
+    def seed_change(self, code: str, change: float, ts: datetime) -> None:
+        """REST 조회(ka90002)로 받은 등락률을 초깃값으로 넣는다. 실시간 체결이 오면 덮어쓴다.
+        장 시작 전·마감 후 조회값은 정규장 등락률이 아닐 수 있어 쓰지 않는다."""
+        ts = ts.astimezone(KST)
+        if ts.date() != self.day or bucket_index(ts) < 0 or ts >= close_cutoff(self.day):
+            return
         with self._lock:
             if code in self.stocks and self.stocks[code].change is None:
                 self.stocks[code].change = change
@@ -141,10 +145,13 @@ class FlowAggregator:
             if stock is None:
                 return
             regular = ts < close_cutoff(self.day)
-            # 등락률은 정규장 체결 중 가장 늦은 것만 반영한다. 시간외·역순 체결은 덮어쓰지 않는다.
-            if change is not None and regular and (stock.change_ts is None or ts >= stock.change_ts):
-                stock.change, stock.change_ts = change, ts
             cum = cum_amount * self.unit_won
+            # 등락률은 정규장(09:00~15:30 단일가) 체결 중 가장 늦은 것만 반영한다. 장전·시간외 체결과
+            # 늦게 도착한 이전 체결은 덮어쓰지 않는다. 같은 초면 누적거래대금이 큰 쪽이 나중 체결이다.
+            key = (ts, cum)
+            in_session = regular and bucket_index(ts) >= 0
+            if change is not None and in_session and (stock.change_key is None or key >= stock.change_key):
+                stock.change, stock.change_key = change, key
             if stock.cum is None:
                 # 첫 관측은 기준점으로만 쓴다. 이전 체결이 어느 구간인지 알 수 없기 때문이다.
                 stock.cum = cum

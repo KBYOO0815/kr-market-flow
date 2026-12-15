@@ -95,7 +95,7 @@ def test_after_close_returns_last_hour_and_ignores_after_hours():
 
 def test_change_is_mean_of_known_constituents():
     agg = make({"T": ["A", "B", "C"]})
-    agg.seed_change("A", 1.0)
+    agg.seed_change("A", 1.0, at(9, 0, 30))
     agg.observe("B", at(9, 1), 0, change=-2.0)
     agg.observe("B", at(9, 2), 1, change=4.0)
     assert agg.snapshot(at(10, 0))["themes"][0]["change"] == 2.5
@@ -192,7 +192,42 @@ def test_out_of_order_tick_does_not_change_change_rate():
 
 def test_realtime_tick_overrides_rest_seed():
     agg = make({"T": ["A"]})
-    agg.seed_change("A", 9.9)
+    agg.seed_change("A", 9.9, at(9, 0, 30))
     agg.observe("A", at(9, 1), 0, change=1.5)
-    agg.seed_change("A", 7.0)  # 이미 값이 있으면 무시
+    agg.seed_change("A", 7.0, at(9, 0, 30))  # 이미 값이 있으면 무시
     assert agg.snapshot(at(10, 0))["themes"][0]["change"] == 1.5
+
+
+# ---- Codex 재리뷰 2: 장 시작 전 체결은 등락률에 반영하지 않기 ----
+
+def test_pre_open_tick_does_not_set_change_rate():
+    """08:50 -3% 체결만 있고 정규장 체결이 없으면 10시 등락률에 나타나지 않는다."""
+    agg = make({"T": ["A", "B"]}, up=(8, 40))
+    agg.observe("A", at(8, 50), 1e8, change=-3.0)
+    agg.observe("B", at(9, 1), 0, change=1.0)
+    assert agg.snapshot(at(10, 0))["themes"][0]["change"] == 1.0
+    agg.observe("A", at(9, 0), 2e8, change=0.5)  # 09:00 정각 체결부터 반영
+    assert agg.snapshot(at(10, 0))["themes"][0]["change"] == 0.75
+
+
+def test_rest_seed_outside_session_ignored():
+    agg = make({"T": ["A"]})
+    agg.seed_change("A", -3.0, at(8, 50))
+    agg.seed_change("A", 4.0, at(16, 0))
+    assert agg.stocks["A"].change is None
+
+
+# ---- Codex 재리뷰 3: 같은 초 역순 체결 ----
+
+def test_same_second_out_of_order_tick_does_not_override_change():
+    agg = make({"T": ["A"]})
+    agg.observe("A", at(9, 30), 10, change=2.0)
+    agg.observe("A", at(9, 30), 9, change=-1.0)  # 같은 초, 누적거래대금이 더 작은 이전 체결
+    assert agg.snapshot(at(10, 0))["themes"][0]["change"] == 2.0
+
+
+def test_same_second_in_order_tick_updates_change():
+    agg = make({"T": ["A"]})
+    agg.observe("A", at(9, 30), 9, change=-1.0)
+    agg.observe("A", at(9, 30), 10, change=2.0)
+    assert agg.snapshot(at(10, 0))["themes"][0]["change"] == 2.0

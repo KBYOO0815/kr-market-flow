@@ -45,9 +45,10 @@ async def _start_kiwoom(settings: Settings, state: State, stop: asyncio.Event) -
         if not themes:
             state.status = "테마를 불러오지 못했습니다"
             return
-        agg = FlowAggregator(themes, datetime.now(KST).date(), settings.amount_unit_won)
+        loaded_at = datetime.now(KST)
+        agg = FlowAggregator(themes, loaded_at.date(), settings.amount_unit_won)
         for code, change in changes.items():
-            agg.seed_change(code, change)
+            agg.seed_change(code, change, loaded_at)
         state.agg = agg
         state.status = None  # 이후 상태는 집계기의 수신 상태를 따른다
         await run_stream(settings.ws_url, rest, agg, stop)
