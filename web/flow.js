@@ -20,7 +20,7 @@ function split(rows,draw,x=0,y=0,w=100,h=100){
 if(typeof document==='undefined')module.exports={metrics,split}
 else {
 const el=id=>document.getElementById(id)
-const live=location.search==='?live=1'
+const live=new URLSearchParams(location.search).getAll('live').includes('1')
 let snapshot,selected
 const fmt=x=>x.toLocaleString('ko-KR',{maximumFractionDigits:1})+'억'
 const signed=x=>x>0?'+':''
@@ -73,8 +73,13 @@ function render(){
 }
 el('period').onchange=render
 async function poll(){
+  let message='데이터 수신 실패 · 재시도 중'
   try{
     const res=await fetch('/api/themes',{cache:'no-store',signal:AbortSignal.timeout(8000)})
+    if(res.status===503){
+      const {detail}=await res.json()
+      if(typeof detail==='string' && detail.trim())message=detail.trim()+' · 재시도 중'
+    }
     if(!res.ok)throw Error()
     const d=await res.json()
     if(!Number.isFinite(Date.parse(d.asOf))||!d.themes.length||!d.themes.every(t=>typeof t.name==='string'&&Number.isFinite(t.change)&&t.amounts.length===12&&t.amounts.every(v=>Number.isFinite(v)&&v>=0)))throw Error()
@@ -83,7 +88,7 @@ async function poll(){
   }catch{
     snapshot=null
     for(const id of ['rank','map','bars','detail','axis'])el(id).replaceChildren()
-    el('stamp').textContent='데이터 수신 실패 · 재시도 중'
+    el('stamp').textContent=message
   }
   setTimeout(poll,5000)
 }
