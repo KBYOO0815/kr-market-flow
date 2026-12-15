@@ -18,6 +18,8 @@ log = logging.getLogger(__name__)
 
 REG_CHUNK = 100
 STALL_SECONDS = 60
+LOGIN_TIMEOUT = 10  # LOGIN 성공 응답을 기다리는 시간(초)
+REG_ACK_TIMEOUT = 10  # 모든 REG 묶음의 성공 응답을 기다리는 시간(초)
 FID_CHANGE = "12"  # 등락율
 FID_CUM_AMOUNT = "14"  # 누적거래대금
 FID_TIME = "20"  # 체결시간 HHMMSS
@@ -46,11 +48,24 @@ def parse_trade_time(value, today) -> datetime | None:
         return None
 
 
+def parse_return_code(msg: dict) -> int | None:
+    """return_code를 정수로 읽는다. 없거나 null이거나 숫자가 아니면 None(성공으로 보지 않는다)."""
+    value = msg.get("return_code")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    return None
+
+
 @dataclass
 class Session:
-    """웹소켓 연결 하나의 상태. pending_reg는 아직 성공 응답을 받지 못한 REG 묶음 수."""
+    """웹소켓 연결 하나의 상태."""
 
-    pending_reg: int = 0
+    logged_in: bool = False
+    pending_reg: int = 0  # 아직 성공 응답을 받지 못한 REG 묶음 수
 
 
 def handle_message(raw: str, agg: FlowAggregator, now: Callable[[], datetime], session: Session) -> str | None:
@@ -59,14 +74,20 @@ def handle_message(raw: str, agg: FlowAggregator, now: Callable[[], datetime], s
         msg = json.loads(raw)
     except json.JSONDecodeError:
         return raw if raw.strip() == "PING" else None
+    if not isinstance(msg, dict):
+        return None
     trnm = msg.get("trnm")
     if trnm == "PING":
         return raw
     if trnm in {"LOGIN", "REG"}:
-        code = int(msg.get("return_code", 0) or 0)
+        code = parse_return_code(msg)
+        if code is None:
+            raise ConnectionError(f"{trnm} 응답에 올바른 return_code가 없습니다")
         if code != 0:
             raise ConnectionError(f"{trnm} 실패: {code} {msg.get('return_msg', '')}")
-        if trnm == "REG" and session.pending_reg > 0:
+        if trnm == "LOGIN":
+            session.logged_in = True
+        elif session.pending_reg > 0:
             session.pending_reg -= 1
             if session.pending_reg == 0:
                 # 모든 묶음의 등록 성공이 확인된 뒤부터 '거래 없음'을 0원으로 인정한다.
@@ -77,7 +98,7 @@ def handle_message(raw: str, agg: FlowAggregator, now: Callable[[], datetime], s
         return None
     current = now()
     for item in msg.get("data") or []:
-        if item.get("type") != "0B":
+        if not isinstance(item, dict) or item.get("type") != "0B":
             continue
         values = item.get("values") or {}
         cum = parse_number(values.get(FID_CUM_AMOUNT))
@@ -89,35 +110,60 @@ def handle_message(raw: str, agg: FlowAggregator, now: Callable[[], datetime], s
     return None
 
 
+def _now() -> datetime:
+    return datetime.now(KST)
+
+
+async def _wait_for(ws, agg: FlowAggregator, session: Session, done: Callable[[], bool], timeout: float, what: str):
+    """done()이 참이 될 때까지 메시지를 처리한다. timeout 안에 안 되면 TimeoutError."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise TimeoutError(f"{what} 응답을 {timeout:g}초 안에 받지 못했습니다")
+        try:
+            raw = await asyncio.wait_for(ws.recv(), remaining)
+        except asyncio.TimeoutError:
+            raise TimeoutError(f"{what} 응답을 {timeout:g}초 안에 받지 못했습니다") from None
+        reply = handle_message(raw, agg, _now, session)
+        if reply is not None:
+            await ws.send(reply)
+
+
 async def run_stream(ws_url: str, rest: KiwoomRest, agg: FlowAggregator, stop: asyncio.Event) -> None:
     backoff = 1
     while not stop.is_set():
-        last_ok = None  # 마지막으로 메시지를 받은 시각
+        last_ok = None  # 정상 수신 중 마지막으로 메시지를 받은 시각
         try:
             async with connect(ws_url, ping_interval=None, max_queue=None) as ws:
-                await ws.send(json.dumps({"trnm": "LOGIN", "token": await rest.token()}))
                 session = Session()
-                handle_message(await asyncio.wait_for(ws.recv(), 10), agg, lambda: datetime.now(KST), session)
+                await ws.send(json.dumps({"trnm": "LOGIN", "token": await rest.token()}))
+                await _wait_for(ws, agg, session, lambda: session.logged_in, LOGIN_TIMEOUT, "LOGIN")
                 regs = reg_messages(agg.codes)
                 session.pending_reg = len(regs)
                 for reg in regs:
                     await ws.send(json.dumps(reg))
-                log.info("실시간 등록 요청: 종목 %d개", len(agg.codes))
+                await _wait_for(ws, agg, session, lambda: session.pending_reg == 0, REG_ACK_TIMEOUT, "REG")
+                log.info("실시간 등록 확인: 종목 %d개, %d묶음", len(agg.codes), len(regs))
                 backoff = 1
+                last_ok = _now()
                 while not stop.is_set():
                     # PING도 체결도 STALL_SECONDS 동안 없으면 수신이 멈춘 것으로 보고 재접속한다.
                     raw = await asyncio.wait_for(ws.recv(), STALL_SECONDS)
-                    last_ok = datetime.now(KST)
-                    reply = handle_message(raw, agg, lambda: datetime.now(KST), session)
+                    last_ok = _now()
+                    reply = handle_message(raw, agg, _now, session)
                     if reply is not None:
                         await ws.send(reply)
         except asyncio.CancelledError:
             raise
-        except Exception as e:  # 네트워크 끊김, 로그인 실패, 수신 정지 등
-            agg.feed_down(last_ok or datetime.now(KST))
-            log.warning("실시간 연결 끊김 (%s), %d초 후 재접속", type(e).__name__, backoff)
+        except Exception as e:  # 네트워크 끊김, 로그인·등록 실패나 무응답, 수신 정지 등
+            agg.feed_down(last_ok or _now())
+            log.warning("실시간 연결 끊김 (%s: %s), %d초 후 재접속", type(e).__name__, e, backoff)
             try:
                 await asyncio.wait_for(stop.wait(), backoff)
             except asyncio.TimeoutError:
                 pass
             backoff = min(backoff * 2, 60)
+
+

@@ -157,3 +157,93 @@ def test_run_stream_marks_feed_down_on_stall_or_drop(monkeypatch, ending):
     assert agg.up_since is None and agg.first_up is not None
     assert len(agg.intervals) == 1
     assert agg.status().startswith("실시간 수신 끊김")
+
+
+# ---- Codex 재리뷰: return_code 누락·null, 등록 응답 타임아웃 ----
+
+@pytest.mark.parametrize("value,expected", [
+    (0, 0), ("0", 0), (" 0 ", 0), (105, 105), ("-1", -1),
+    (None, None), ("", None), ("abc", None), (True, None), (False, None), (0.0, None), ([], None),
+])
+def test_parse_return_code(value, expected):
+    assert realtime.parse_return_code({"return_code": value}) == expected
+
+
+def test_parse_return_code_missing():
+    assert realtime.parse_return_code({}) is None
+
+
+@pytest.mark.parametrize("trnm", ["LOGIN", "REG"])
+@pytest.mark.parametrize("body", [{}, {"return_code": None}, {"return_code": "abc"}, {"return_code": False}])
+def test_missing_or_null_return_code_is_not_success(trnm, body):
+    agg = agg_for("A")
+    session = Session(pending_reg=1)
+    with pytest.raises(ConnectionError, match="return_code"):
+        handle_message(json.dumps({"trnm": trnm, **body}), agg, now, session)
+    assert not session.logged_in
+    assert session.pending_reg == 1
+    assert agg.up_since is None
+
+
+def test_string_zero_return_code_is_success():
+    agg = agg_for("A")
+    session = Session(pending_reg=1)
+    handle_message(json.dumps({"trnm": "LOGIN", "return_code": "0"}), agg, now, session)
+    handle_message(json.dumps({"trnm": "REG", "return_code": "0"}), agg, now, session)
+    assert session.logged_in and agg.up_since == now()
+
+
+def test_non_object_json_is_ignored():
+    assert handle_message("[1, 2]", agg_for("A"), now, Session()) is None
+    assert handle_message('"PING"', agg_for("A"), now, Session()) is None
+
+
+def run_once(monkeypatch, agg, incoming, **timeouts):
+    async def go():
+        stop = asyncio.Event()
+        ws = FakeWs(incoming, stop)
+        monkeypatch.setattr(realtime, "connect", lambda *a, **k: ws)
+        for name, value in {"STALL_SECONDS": 0.05, "LOGIN_TIMEOUT": 0.05, "REG_ACK_TIMEOUT": 0.05, **timeouts}.items():
+            monkeypatch.setattr(realtime, name, value)
+        await asyncio.wait_for(realtime.run_stream("wss://x", FakeRest(), agg, stop), 5)
+        return ws
+
+    return asyncio.run(go())
+
+
+def test_reg_ack_timeout_reconnects_without_feed_up(monkeypatch):
+    """REG 성공 응답이 끝내 오지 않으면 정상 수신으로 바꾸지 않고 재접속한다. 그 사이 체결은 기준점만 기록."""
+    agg = agg_for(*[f"{i:06d}" for i in range(101)])
+    ws = run_once(monkeypatch, agg, [json.dumps({"trnm": "LOGIN", "return_code": 0}),
+                                     json.dumps({"trnm": "REG", "return_code": 0}),  # 두 묶음 중 하나만
+                                     json.dumps({"trnm": "PING"}),
+                                     real("000000", "1000")])
+    assert [m["trnm"] for m in ws.sent] == ["LOGIN", "REG", "REG", "PING"]
+    assert agg.first_up is None and agg.up_since is None
+    assert agg.status() == "실시간 등록 확인 대기 중"
+    assert agg.stocks["000000"].cum == 1000
+
+
+def test_login_ack_timeout_sends_no_reg(monkeypatch):
+    agg = agg_for("A")
+    ws = run_once(monkeypatch, agg, [json.dumps({"trnm": "PING"})])
+    assert [m["trnm"] for m in ws.sent] == ["LOGIN", "PING"]
+    assert agg.first_up is None
+
+
+def test_login_ack_after_ping_still_registers(monkeypatch):
+    agg = agg_for("A")
+    ws = run_once(monkeypatch, agg, [json.dumps({"trnm": "PING"}),
+                                     json.dumps({"trnm": "LOGIN", "return_code": 0}),
+                                     json.dumps({"trnm": "REG", "return_code": 0})])
+    assert [m["trnm"] for m in ws.sent] == ["LOGIN", "PING", "REG"]
+    assert agg.first_up is not None
+
+
+def test_login_without_return_code_sends_no_reg(monkeypatch):
+    agg = agg_for("A")
+    ws = run_once(monkeypatch, agg, [json.dumps({"trnm": "LOGIN"}), ConnectionResetError()],
+                  LOGIN_TIMEOUT=1)
+    # return_code 없는 LOGIN은 실패로 보고 재접속해 다시 LOGIN한다. REG는 한 번도 보내지 않는다.
+    assert [m["trnm"] for m in ws.sent] == ["LOGIN", "LOGIN"]
+    assert agg.first_up is None
