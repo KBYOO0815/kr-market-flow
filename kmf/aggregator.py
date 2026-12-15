@@ -3,6 +3,10 @@
 체결 한 건의 거래대금을 더하지 않고, 종목별 '누적거래대금'의 증가분을 5분 구간에 나눠 담는다.
 누적값은 단조 증가하므로 같은 체결이 두 번 오거나(중복), 재접속 뒤 다시 오거나, 순서가 바뀌어도
 증가분이 0 또는 음수가 되어 무시된다. 따라서 중복 집계가 생기지 않는다.
+
+실시간 수신이 정상이던 시간(feed_up ~ feed_down)도 함께 기록한다. 수신이 확인되지 않은 구간은
+'거래 없음(0원)'과 구분해 결측으로 보고, 결측이 있는 1시간 창은 응답하지 않는다(NotReady).
+재접속 직후 첫 체결은 기준점으로만 써서, 끊긴 동안 쌓인 거래대금이 한 구간에 몰리지 않게 한다.
 """
 
 from __future__ import annotations
@@ -41,33 +45,39 @@ def close_cutoff(day: date) -> datetime:
     return datetime.combine(day, time(15, 31), KST)
 
 
+def bucket_end(day: date, index: int) -> datetime:
+    """구간이 끝나는 시각. 마지막 구간은 15:30 단일가 체결이 들어오는 15:31까지로 본다."""
+    return close_cutoff(day) if index >= LAST_BUCKET else bucket_start(day, index + 1)
+
+
+def _hm(ts: datetime) -> str:
+    return ts.astimezone(KST).strftime("%H:%M")
+
+
 @dataclass
 class _Stock:
     cum: float | None = None  # 지금까지 본 가장 큰 누적거래대금(원)
-    change: float | None = None  # 최근 등락률(%)
+    rebase: bool = False  # 재접속 뒤 다음 증가분은 버리고 기준점만 옮긴다
+    change: float | None = None  # 정규장 최근 체결 기준 등락률(%)
+    change_ts: datetime | None = None  # change를 정한 체결 시각. None이면 REST 초깃값
     buckets: dict[int, float] = field(default_factory=dict)  # 구간 번호 -> 거래대금(원)
 
 
 class FlowAggregator:
-    def __init__(self, themes: dict[str, list[str]], started_at: datetime, unit_won: float = 1.0):
+    def __init__(self, themes: dict[str, list[str]], day: date, unit_won: float = 1.0):
         if not themes:
             raise ValueError("테마가 없습니다")
         self.themes = {name: list(dict.fromkeys(codes)) for name, codes in themes.items()}
         self.unit_won = unit_won
         self._lock = threading.Lock()
-        self._reset(started_at)
+        self.first_up: datetime | None = None  # 처음 수신을 확인한 시각
+        self.up_since: datetime | None = None  # 지금 이어지고 있는 정상 수신의 시작
+        self.down_since: datetime | None = None  # 마지막으로 끊긴 시각
+        self.intervals: list[tuple[datetime, datetime]] = []  # 끝난 정상 수신 구간
+        self._new_day(day)
 
-    def _reset(self, started_at: datetime) -> None:
-        started_at = started_at.astimezone(KST)
-        self.day = started_at.date()
-        # 수집 시작 시각 이후에 '처음부터' 지켜본 구간만 완전한 구간으로 본다.
-        idx = bucket_index(started_at)
-        if idx < 0:
-            self.first_full = 0
-        elif started_at == bucket_start(self.day, idx):
-            self.first_full = idx
-        else:
-            self.first_full = idx + 1
+    def _new_day(self, day: date) -> None:
+        self.day = day
         self.stocks: dict[str, _Stock] = {
             code: _Stock() for codes in self.themes.values() for code in codes
         }
@@ -76,8 +86,45 @@ class FlowAggregator:
     def codes(self) -> list[str]:
         return list(self.stocks)
 
+    # ---- 수신 상태 ----
+    def feed_up(self, ts: datetime) -> None:
+        """실시간 등록과 수신이 확인되었다. 이미 정상이면 아무것도 하지 않는다."""
+        ts = ts.astimezone(KST)
+        with self._lock:
+            if self.up_since is not None:
+                return
+            self.up_since = ts
+            if self.first_up is None:
+                self.first_up = ts
+            for stock in self.stocks.values():
+                stock.rebase = stock.cum is not None
+
+    def feed_down(self, ts: datetime) -> None:
+        """연결이 끊겼거나 수신이 멈췄다. ts는 마지막으로 정상 수신한 시각."""
+        ts = ts.astimezone(KST)
+        with self._lock:
+            if self.up_since is None:
+                return
+            self.intervals.append((self.up_since, max(ts, self.up_since)))
+            self.up_since = None
+            self.down_since = ts
+
+    def _covered(self, start: datetime, end: datetime) -> bool:
+        if self.up_since is not None and self.up_since <= start:
+            return True
+        return any(s <= start and e >= end for s, e in self.intervals)
+
+    def status(self) -> str:
+        with self._lock:
+            if self.up_since is not None:
+                return "수집 중"
+            if self.first_up is None:
+                return "실시간 등록 확인 대기 중"
+            return f"실시간 수신 끊김, 재접속 중 ({_hm(self.down_since)}부터)"
+
+    # ---- 데이터 ----
     def seed_change(self, code: str, change: float) -> None:
-        """REST 조회(ka90002)로 받은 등락률을 초깃값으로 넣는다."""
+        """REST 조회(ka90002)로 받은 등락률을 초깃값으로 넣는다. 실시간 체결이 오면 덮어쓴다."""
         with self._lock:
             if code in self.stocks and self.stocks[code].change is None:
                 self.stocks[code].change = change
@@ -89,12 +136,14 @@ class FlowAggregator:
             if ts.date() != self.day:
                 if ts.date() < self.day:
                     return
-                self._reset(datetime.combine(ts.date(), time(0, 0), KST))
+                self._new_day(ts.date())
             stock = self.stocks.get(code)
             if stock is None:
                 return
-            if change is not None:
-                stock.change = change
+            regular = ts < close_cutoff(self.day)
+            # 등락률은 정규장 체결 중 가장 늦은 것만 반영한다. 시간외·역순 체결은 덮어쓰지 않는다.
+            if change is not None and regular and (stock.change_ts is None or ts >= stock.change_ts):
+                stock.change, stock.change_ts = change, ts
             cum = cum_amount * self.unit_won
             if stock.cum is None:
                 # 첫 관측은 기준점으로만 쓴다. 이전 체결이 어느 구간인지 알 수 없기 때문이다.
@@ -104,12 +153,15 @@ class FlowAggregator:
             if delta <= 0:
                 return  # 중복·재전송·역순 체결
             stock.cum = cum
+            if stock.rebase:
+                stock.rebase = False  # 끊긴 동안 쌓인 증가분은 어느 구간인지 알 수 없어 버린다
+                return
             idx = bucket_index(ts)
-            if idx >= 0 and ts < close_cutoff(self.day):
+            if idx >= 0 and regular:
                 stock.buckets[idx] = stock.buckets.get(idx, 0.0) + delta
 
     def snapshot(self, now: datetime) -> dict:
-        """README의 GET /api/themes 응답. 12개 연속 완료 구간이 없으면 NotReady."""
+        """README의 GET /api/themes 응답. 수신이 확인된 연속 12개 완료 구간이 없으면 NotReady."""
         now = now.astimezone(KST)
         with self._lock:
             if now.date() != self.day:
@@ -117,14 +169,20 @@ class FlowAggregator:
             current = bucket_index(now)
             if current < 0:
                 raise NotReady("장 시작 전입니다")
-            if now >= bucket_start(self.day, LAST_BUCKET + 1):
+            if now >= close_cutoff(self.day):
                 last = LAST_BUCKET
             else:
-                last = min(current - 1, LAST_BUCKET)
+                last = min(current - 1, LAST_BUCKET - 1)
             first = last - WINDOW + 1
-            if first < self.first_full:
-                ready_at = bucket_start(self.day, self.first_full + WINDOW).strftime("%H:%M")
-                raise NotReady(f"1시간 분량을 모으는 중입니다 ({ready_at} KST부터 제공)")
+            if first < 0:
+                ready = bucket_start(self.day, WINDOW)
+                raise NotReady(f"1시간 분량을 모으는 중입니다 ({_hm(ready)} KST부터 제공)")
+            missing = [
+                b for b in range(first, last + 1)
+                if not self._covered(bucket_start(self.day, b), bucket_end(self.day, b))
+            ]
+            if missing:
+                raise NotReady(self._missing_reason(missing[-1]))
             themes = []
             for name, codes in self.themes.items():
                 stocks = [self.stocks[c] for c in codes]
@@ -135,5 +193,20 @@ class FlowAggregator:
                 changes = [s.change for s in stocks if s.change is not None]
                 change = round(sum(changes) / len(changes), 2) if changes else 0.0
                 themes.append({"name": name, "change": change, "amounts": amounts})
-            as_of = bucket_start(self.day, last + 1)
+            as_of = bucket_end(self.day, last) if last < LAST_BUCKET else bucket_start(self.day, last + 1)
             return {"asOf": as_of.isoformat(), "themes": themes}
+
+    def _missing_reason(self, last_missing: int) -> str:
+        if self.first_up is None:
+            return "실시간 등록 확인을 기다리는 중입니다"
+        if self.up_since is None:
+            return f"실시간 수신이 끊겨 재접속 중입니다 ({_hm(self.down_since)}부터)"
+        ready_idx = last_missing + 1 + WINDOW
+        if ready_idx > LAST_BUCKET + 1:
+            return "수신이 확인되지 않은 구간이 있어 오늘은 1시간 연속 데이터를 제공할 수 없습니다"
+        ready = _hm(bucket_start(self.day, ready_idx))
+        if bucket_start(self.day, last_missing) < self.first_up:
+            return f"1시간 분량을 모으는 중입니다 ({ready} KST부터 제공)"
+        return f"수신이 끊겼던 구간이 있어 {ready} KST부터 다시 제공합니다"
+
+

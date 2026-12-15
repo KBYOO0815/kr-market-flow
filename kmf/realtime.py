@@ -16,6 +16,7 @@ from .kiwoom import KiwoomRest, parse_number
 log = logging.getLogger(__name__)
 
 REG_CHUNK = 100
+STALL_SECONDS = 60
 FID_CHANGE = "12"  # 등락율
 FID_CUM_AMOUNT = "14"  # 누적거래대금
 FID_TIME = "20"  # 체결시간 HHMMSS
@@ -57,10 +58,13 @@ def handle_message(raw: str, agg: FlowAggregator, now: Callable[[], datetime]) -
         code = int(msg.get("return_code", 0) or 0)
         if code != 0:
             raise ConnectionError(f"{trnm} 실패: {code} {msg.get('return_msg', '')}")
+        if trnm == "REG":
+            agg.feed_up(now())  # 등록 성공이 확인된 뒤부터 '거래 없음'을 0원으로 인정한다
         return None
     if trnm != "REAL":
         return None
     current = now()
+    agg.feed_up(current)  # 등록 응답이 없더라도 체결이 오면 등록된 것이다
     for item in msg.get("data") or []:
         if item.get("type") != "0B":
             continue
@@ -77,22 +81,26 @@ def handle_message(raw: str, agg: FlowAggregator, now: Callable[[], datetime]) -
 async def run_stream(ws_url: str, rest: KiwoomRest, agg: FlowAggregator, stop: asyncio.Event) -> None:
     backoff = 1
     while not stop.is_set():
+        last_ok = None  # 마지막으로 메시지를 받은 시각
         try:
             async with connect(ws_url, ping_interval=None, max_queue=None) as ws:
                 await ws.send(json.dumps({"trnm": "LOGIN", "token": await rest.token()}))
                 handle_message(await asyncio.wait_for(ws.recv(), 10), agg, lambda: datetime.now(KST))
                 for reg in reg_messages(agg.codes):
                     await ws.send(json.dumps(reg))
-                log.info("실시간 등록 완료: 종목 %d개", len(agg.codes))
+                log.info("실시간 등록 요청: 종목 %d개", len(agg.codes))
                 backoff = 1
                 while not stop.is_set():
-                    raw = await ws.recv()
+                    # PING도 체결도 STALL_SECONDS 동안 없으면 수신이 멈춘 것으로 보고 재접속한다.
+                    raw = await asyncio.wait_for(ws.recv(), STALL_SECONDS)
+                    last_ok = datetime.now(KST)
                     reply = handle_message(raw, agg, lambda: datetime.now(KST))
                     if reply is not None:
                         await ws.send(reply)
         except asyncio.CancelledError:
             raise
-        except Exception as e:  # 네트워크 끊김, 로그인 실패 등
+        except Exception as e:  # 네트워크 끊김, 로그인 실패, 수신 정지 등
+            agg.feed_down(last_ok or datetime.now(KST))
             log.warning("실시간 연결 끊김 (%s), %d초 후 재접속", type(e).__name__, backoff)
             try:
                 await asyncio.wait_for(stop.wait(), backoff)

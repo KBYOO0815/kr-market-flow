@@ -24,7 +24,12 @@ log = logging.getLogger(__name__)
 class State:
     agg: FlowAggregator | None = None
     clock: Callable[[], datetime] = staticmethod(lambda: datetime.now(KST))
-    status: str = "수집기 시작 중"
+    status: str | None = "수집기 시작 중"  # None이면 집계기의 수신 상태를 쓴다
+
+    def describe(self) -> str:
+        if self.status is not None or self.agg is None:
+            return self.status or "수집기 시작 중"
+        return self.agg.status()
 
 
 async def _start_kiwoom(settings: Settings, state: State, stop: asyncio.Event) -> None:
@@ -40,16 +45,18 @@ async def _start_kiwoom(settings: Settings, state: State, stop: asyncio.Event) -
         if not themes:
             state.status = "테마를 불러오지 못했습니다"
             return
-        agg = FlowAggregator(themes, datetime.now(KST), settings.amount_unit_won)
+        agg = FlowAggregator(themes, datetime.now(KST).date(), settings.amount_unit_won)
         for code, change in changes.items():
             agg.seed_change(code, change)
         state.agg = agg
-        state.status = "수집 중"
+        state.status = None  # 이후 상태는 집계기의 수신 상태를 따른다
         await run_stream(settings.ws_url, rest, agg, stop)
     except Exception as e:
         state.status = f"수집기 오류: {type(e).__name__}"
         log.exception("수집기 중단")
     finally:
+        if state.agg is not None:
+            state.agg.feed_down(datetime.now(KST))
         await rest.aclose()
 
 
@@ -67,7 +74,7 @@ def create_app(settings: Settings | None = None, state: State | None = None, sta
             from .synthetic import SyntheticClock, SyntheticFeed
 
             feed = SyntheticFeed(SyntheticClock())
-            state.agg, state.clock, state.status = feed.agg, feed.clock, "합성 데이터"
+            state.agg, state.clock, state.status = feed.agg, feed.clock, None
             task = asyncio.create_task(feed.run(stop))
         yield
         stop.set()
@@ -81,8 +88,8 @@ def create_app(settings: Settings | None = None, state: State | None = None, sta
 
     @app.get("/api/themes")
     def themes():
-        if state.agg is None:
-            return JSONResponse({"detail": state.status}, status_code=503, headers={"Cache-Control": "no-store"})
+        if state.agg is None or state.status is not None:  # 시작 전이거나 수집기가 멈춤
+            return JSONResponse({"detail": state.describe()}, status_code=503, headers={"Cache-Control": "no-store"})
         try:
             body = state.agg.snapshot(state.clock())
         except NotReady as e:
@@ -91,7 +98,7 @@ def create_app(settings: Settings | None = None, state: State | None = None, sta
 
     @app.get("/api/health")
     def health():
-        return {"source": settings.source, "status": state.status}
+        return {"source": settings.source, "status": state.describe()}
 
     if settings.web_dir.is_dir():
         app.mount("/", StaticFiles(directory=settings.web_dir, html=True), name="web")

@@ -40,7 +40,8 @@ class SyntheticFeed:
     def __init__(self, clock: SyntheticClock):
         self.clock = clock
         self.opened = clock.start.replace(hour=9, minute=0, second=0, microsecond=0)
-        self.agg = FlowAggregator(THEMES, self.opened)
+        self.agg = FlowAggregator(THEMES, self.opened.date())
+        self.agg.feed_up(self.opened)
         self.cum = {c: 0.0 for c in self.agg.codes}
         for code in self.agg.codes:
             self.agg.observe(code, self.opened, 0.0)
