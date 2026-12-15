@@ -1,0 +1,26 @@
+<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>테마 흐름 | KR Market Flow</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;background:#0a101b;color:#eff4ff;font:15px system-ui;max-width:1190px;padding:3vw;font-variant-numeric:tabular-nums}
+header,nav,.row,footer{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+header{color:#63e4cb;letter-spacing:2px;font-weight:800;border-bottom:1px solid #293549;padding-bottom:18px}
+#stamp{letter-spacing:0;color:#ffd282;font-size:13px}h1{letter-spacing:-1.5px}h2{font-size:17px;margin:0 0 16px}
+main{display:grid;grid-template-columns:1.7fr 1fr;gap:16px;margin:14px 0}
+section{background:#121c2c;border:1px solid #233148;border-radius:16px;padding:20px;min-width:0}
+button,select{cursor:pointer;background:#1c2b40;color:inherit;border:0;font:inherit;padding:9px;border-radius:7px}
+button:hover,button[aria-pressed=true]{box-shadow:inset 0 0 0 2px #84f4de}
+small,footer,p{color:#a7b6cc;font-size:13px;line-height:1.7}
+#map{height:405px;position:relative}#map button{position:absolute;border:2px solid #121c2c;font-weight:700;padding:2px;overflow:hidden;font-size:clamp(12px,1.4vw,19px)}
+#map small{display:block;color:white;font-weight:400}
+.row{width:100%;background:none;border-bottom:1px solid #253449;padding:13px 8px;font-size:14px}
+.row b{margin-right:auto}#bars{display:flex;align-items:end;height:115px;gap:1%;background:repeating-linear-gradient(#27344a 0 1px,transparent 1px 33%)}
+i{flex:1;background:#415976;border-radius:4px 4px 0 0}footer{margin-top:8px}
+@media(max-width:780px){main{display:block}section{margin-bottom:12px;padding:13px}#map{height:350px}h1{font-size:24px}}
+</style>
+<header>▥ KR MARKET FLOW <span id="stamp">연결 확인 중</span></header>
+<nav><h1>국내 증시 테마 흐름</h1><select id="period" aria-label="집계 구간"><option value="1">최근 5분</option><option value="3">최근 15분</option><option value="6">최근 30분</option></select></nav>
+<main><section><h2>거래대금 지도</h2><div id="map"></div><footer>면적 · 거래대금 <span>평균 등락률　🔴 상승　🔵 하락</span></footer></section>
+<section><h2>거래대금 증가 순위</h2><small>테마　 /　 거래대금　 /　 직전 구간 대비</small><div id="rank"></div></section></main>
+<section><h2 id="detail">테마를 선택하세요</h2><div id="bars"></div><footer id="axis"></footer></section>
+<p>거래대금은 매수와 매도가 체결된 금액입니다. 순매수 규모를 나타내지 않으며, 여러 테마에 속한 종목은 중복 집계됩니다.</p>
+<script src="flow.js"></script></html>
