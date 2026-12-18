@@ -48,6 +48,12 @@ def parse_trade_time(value, today) -> datetime | None:
         return None
 
 
+class ResponseError(ConnectionError):
+    def __init__(self, code: int):
+        self.code = code
+        super().__init__(f"응답 오류 {code}")
+
+
 def parse_return_code(msg: dict) -> int | None:
     """return_code를 정수로 읽는다. 없거나 null이거나 숫자가 아니면 None(성공으로 보지 않는다)."""
     value = msg.get("return_code")
@@ -84,7 +90,7 @@ def handle_message(raw: str, agg: FlowAggregator, now: Callable[[], datetime], s
         if code is None:
             raise ConnectionError(f"{trnm} 응답에 올바른 return_code가 없습니다")
         if code != 0:
-            raise ConnectionError(f"{trnm} 실패: {code} {msg.get('return_msg', '')}")
+            raise ResponseError(code)
         if trnm == "LOGIN":
             session.logged_in = True
         elif session.pending_reg > 0:
@@ -134,18 +140,22 @@ async def _wait_for(ws, agg: FlowAggregator, session: Session, done: Callable[[]
 async def run_stream(ws_url: str, rest: KiwoomRest, agg: FlowAggregator, stop: asyncio.Event) -> None:
     backoff = 1
     while not stop.is_set():
+        phase = "CONNECT"
         last_ok = None  # 정상 수신 중 마지막으로 메시지를 받은 시각
         try:
             async with connect(ws_url, ping_interval=None, max_queue=None) as ws:
+                phase = "LOGIN"
                 session = Session()
                 await ws.send(json.dumps({"trnm": "LOGIN", "token": await rest.token()}))
                 await _wait_for(ws, agg, session, lambda: session.logged_in, LOGIN_TIMEOUT, "LOGIN")
+                phase = "REG"
                 regs = reg_messages(agg.codes)
                 session.pending_reg = len(regs)
                 for reg in regs:
                     await ws.send(json.dumps(reg))
                 await _wait_for(ws, agg, session, lambda: session.pending_reg == 0, REG_ACK_TIMEOUT, "REG")
                 log.info("실시간 등록 확인: 종목 %d개, %d묶음", len(agg.codes), len(regs))
+                phase = "STREAM"
                 backoff = 1
                 last_ok = _now()
                 while not stop.is_set():
@@ -159,7 +169,9 @@ async def run_stream(ws_url: str, rest: KiwoomRest, agg: FlowAggregator, stop: a
             raise
         except Exception as e:  # 네트워크 끊김, 로그인·등록 실패나 무응답, 수신 정지 등
             agg.feed_down(last_ok or _now())
-            log.warning("실시간 연결 끊김 (%s: %s), %d초 후 재접속", type(e).__name__, e, backoff)
+            code = e.code if isinstance(e, ResponseError) else None
+            log.warning("실시간 연결 끊김 phase=%s type=%s code=%s retry=%ds",
+                        phase, type(e).__name__, code, backoff)
             try:
                 await asyncio.wait_for(stop.wait(), backoff)
             except asyncio.TimeoutError:

@@ -247,3 +247,13 @@ def test_login_without_return_code_sends_no_reg(monkeypatch):
     # return_code 없는 LOGIN은 실패로 보고 재접속해 다시 LOGIN한다. REG는 한 번도 보내지 않는다.
     assert [m["trnm"] for m in ws.sent] == ["LOGIN", "LOGIN"]
     assert agg.first_up is None
+
+def test_no_raw_errors_in_logs(monkeypatch, caplog):
+    login = json.dumps({"trnm": "LOGIN", "return_code": 0})
+    for phase in ("LOGIN", "REG"):
+        failure = json.dumps({"trnm": phase, "return_code": 91, "return_msg": "fake-secret"})
+        frames = [login] if phase == "REG" else []
+        run_once(monkeypatch, agg_for("A"), frames + [failure, ConnectionResetError("fake-token")])
+        assert f"phase={phase} type=ResponseError code=91" in caplog.text
+        assert "ConnectionResetError" in caplog.text
+        assert "fake-secret" not in caplog.text and "fake-token" not in caplog.text

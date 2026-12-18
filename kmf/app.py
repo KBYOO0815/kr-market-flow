@@ -54,7 +54,7 @@ async def _start_kiwoom(settings: Settings, state: State, stop: asyncio.Event) -
         await run_stream(settings.ws_url, rest, agg, stop)
     except Exception as e:
         state.status = f"수집기 오류: {type(e).__name__}"
-        log.exception("수집기 중단")
+        log.error("수집기 중단 type=%s", type(e).__name__)
     finally:
         if state.agg is not None:
             state.agg.feed_down(datetime.now(KST))
