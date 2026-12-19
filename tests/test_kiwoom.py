@@ -6,6 +6,7 @@ from kmf import kiwoom
 from kmf.kiwoom import KiwoomRest, load_themes, parse_number
 
 kiwoom.PAGE_DELAY = 0
+kiwoom.MIN_INTERVAL = 0
 
 
 def fake_server():

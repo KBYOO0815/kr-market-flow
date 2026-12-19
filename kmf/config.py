@@ -21,6 +21,8 @@ class Settings:
     max_items: int
     amount_unit_won: float
     web_dir: Path
+    flow_top_n: int = 100
+    include_funds: bool = False
 
     @property
     def rest_base(self) -> str:
@@ -55,7 +57,9 @@ def load_settings() -> Settings:
         mock=_bool(env.get("KIWOOM_MOCK")),
         theme_limit=int(env.get("KMF_THEME_LIMIT", "30")),
         max_items=int(env.get("KMF_MAX_ITEMS", "300")),
-        # 실시간 0B 누적거래대금(FID 14)의 단위. 백만원으로 알려져 있으나 공식 명세 확인 전까지 설정값으로 둔다.
+        # 실시간 0B 누적거래대금(FID 14)의 단위. 공식 명세(kiwoom_api_spec.json)상 백만원.
         amount_unit_won=float(env.get("KMF_AMOUNT_UNIT_WON", "1000000")),
         web_dir=Path(env.get("KMF_WEB_DIR", str(root / "web"))),
+        flow_top_n=int(env.get("KMF_FLOW_TOP_N", "100")),
+        include_funds=_bool(env.get("KMF_INCLUDE_FUNDS")),
     )
