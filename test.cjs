@@ -27,3 +27,14 @@ for(const [search,status,detail,expected] of [
     assert.equal(retry,5000)
   })
 }
+
+test('analysis hides short windows, escapes labels and distinguishes zero from missing',()=>{
+ const source=require('node:fs').readFileSync(require.resolve('./web/analysis.js'),'utf8')
+ const env=vm.createContext({document:{getElementById:()=>({})},location:{search:''},setInterval(){},fetch:()=>new Promise(()=>{}),AbortSignal})
+ vm.runInContext(source,env)
+ assert.equal(vm.runInContext('num(null)',env),'—')
+ assert.equal(vm.runInContext('num(-0)',env),'0')
+ const html=vm.runInContext("detail({name:'<img>',themes:[],trend:{days:5,return60:777},investors:{days:5,d60:{foreign:888}}})",env)
+ assert.match(html,/&lt;img&gt;/)
+ assert.doesNotMatch(html,/777|888|<img>/)
+})

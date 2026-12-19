@@ -101,3 +101,4 @@ else{
   render()
 }
 }
+if(typeof document!=='undefined')document.getElementById('analysis')?.setAttribute?.('href','analysis.html'+location.search)
