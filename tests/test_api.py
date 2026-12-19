@@ -68,3 +68,15 @@ def test_kiwoom_without_keys_reports_status():
     with TestClient(create_app(settings("kiwoom"))) as client:
         assert client.get("/api/themes").status_code == 503
         assert "KIWOOM_APPKEY" in client.get("/api/health").json()["status"]
+
+
+def test_flow_synthetic_and_without_keys():
+    with TestClient(create_app(settings())) as client:
+        res = client.get("/api/flow")
+        assert res.status_code == 200
+        body = res.json()
+        assert len(body["stocks"]) == 100 and body["themes"] and body["index"]["KOSPI"]
+    with TestClient(create_app(settings("kiwoom"))) as client:
+        res = client.get("/api/flow")
+        assert res.status_code == 503 and "KIWOOM_APPKEY" in res.json()["detail"]
+        assert "KIWOOM_APPKEY" in client.get("/api/health").json()["flowStatus"]
