@@ -76,7 +76,9 @@ class SyntheticFlow:
     def snapshot(self) -> dict:
         now = self.clock()
         body = build(market_input(now))
+        body["generatedAt"] = now.isoformat(timespec="seconds")
         body["session"] = "open"
+        body["fundFilter"] = "list"
         body["sources"] = {"synthetic": now.isoformat(timespec="seconds")}
         body["failures"] = {}
         return body

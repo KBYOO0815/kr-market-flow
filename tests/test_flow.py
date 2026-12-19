@@ -30,7 +30,45 @@ def test_trend_returns_position_and_label():
 def test_trend_needs_enough_history():
     assert trend(100, bars([100] * 4)) is None
     short = trend(100, bars([90] * 10))
-    assert short["return20"] is None and short["ma20Gap"] is None and short["return60"] is not None
+    assert short["return20"] is None and short["ma20Gap"] is None
+
+
+# ---- Codex 리뷰 #6: 60일 미만이면 60일 지표를 내지 않는다 ----
+
+def test_short_history_has_no_60_day_metrics():
+    """종가 100 일봉 5개와 현재가 110: 5일 수익률은 10%지만 60일 수익률·위치·판정은 없다."""
+    t = trend(110, bars([100] * 5))
+    assert t["return5"] == 10.0
+    assert t["return20"] is None and t["return60"] is None and t["position"] is None
+    assert t["ma60Gap"] is None and t["label"] is None  # 일봉이 모자라면 횡보로 단정하지 않는다
+    t59 = trend(110, bars([100] * 59))
+    assert t59["return60"] is None and t59["return20"] == 10.0
+    assert trend(110, bars([100] * 60))["return60"] == 10.0
+
+
+def test_short_investor_history_has_no_long_sums():
+    one = investor_sums([InvestorDay("d0", -1, 2, -1)])
+    assert one["d5"] is None and one["d20"] is None and one["d60"] is None
+    s = investor_sums([InvestorDay(f"d{i}", -1, 2, -1) for i in range(20)])
+    assert s["d20"]["foreign"] == 0.4 and s["d60"] is None
+
+
+def test_index_needs_60_days_for_return60():
+    from kmf.flow import index_view
+
+    assert index_view(IndexNow(110, 1), [100.0] * 30) == {"value": 110, "change": 1, "return20": 10.0, "return60": None}
+    assert index_view(IndexNow(110, 1), [90.0] + [100.0] * 60)["return60"] == 10.0
+
+
+def test_theme_60_day_figures_use_only_complete_members():
+    inp = sample_input()
+    inp.daily["000002"] = bars([2500] * 10)  # 60일 미만
+    inp.investors["000002"] = [InvestorDay("d0", 1, 1, 1)]
+    semi = {t["name"]: t for t in build(inp)["themes"]}["반도체"]
+    assert semi["flow60"]["count"] == 1 and semi["flow60"]["foreign"] == 90.0  # 000001만
+    assert semi["return60Count"] == 1
+    s2 = next(s for s in build(inp)["stocks"] if s["code"] == "000002")
+    assert s2["vsIndex"]["d60"] is None and s2["investors"]["d60"] is None
 
 
 def test_investor_sums_and_leaders_in_eok():

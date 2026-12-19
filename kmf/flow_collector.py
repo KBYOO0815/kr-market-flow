@@ -23,22 +23,36 @@ log = logging.getLogger(__name__)
 FAST_SECONDS = 60
 BROKER_SECONDS = 300
 IDLE_SECONDS = 600  # 장 시간 밖 조회 간격
+MIN_WAIT = 1  # 갱신 사이 최소 대기(초)
 HISTORY_DAYS = 60
 MARKETS = {KOSPI: "001", KOSDAQ: "101"}
 INDEX_QUERY = {KOSPI: {"mrkt_tp": "0", "inds_cd": "001"}, KOSDAQ: {"mrkt_tp": "1", "inds_cd": "101"}}
 PROGRAM_MARKETS = {KOSPI: "P00101", KOSDAQ: "P10102"}
 INVESTOR_CODES = {"foreign_m": "6", "institution_m": "7", "other_corp_m": "5"}
-FUND_PREFIXES = (
+FUND_MARKETS = ("8", "60", "70", "90")  # ka10099 시장구분: ETF, ETN, 손실제한 ETN, 변동성 ETN
+# 종목정보 리스트를 못 받았을 때만 쓰는 예비 판정. 브랜드 뒤에 공백이 와야 ETF로 본다(HK이노엔 등 오분류 방지).
+FUND_BRANDS = (
     "KODEX", "TIGER", "KBSTAR", "RISE", "ACE", "SOL", "HANARO", "ARIRANG", "KOSEF", "PLUS", "TIMEFOLIO",
     "KIWOOM", "1Q", "WON", "BNK", "TREX", "FOCUS", "UNICORN", "VITA", "ITF", "KCGI", "TRUSTON", "마이다스",
     "에셋플러스", "히어로즈", "파워", "HK", "DAISHIN343",
 )
 
 
-def is_fund(name: str) -> bool:
-    """ETF·ETN으로 보이는 종목. 테마가 없고 거래대금 순위를 차지하므로 기본으로 뺀다."""
-    upper = name.strip().upper()
-    return "ETN" in upper or any(upper.startswith(p.upper()) for p in FUND_PREFIXES)
+def looks_like_fund(name: str) -> bool:
+    """이름만으로 본 ETF·ETN 여부(예비). 'KODEX 200', '... ETN', '... ETN(H)'는 참, 'HK이노엔'은 거짓."""
+    words = name.strip().upper().replace("(", " ").split()
+    if not words:
+        return False
+    return "ETN" in words or words[0] in {b.upper() for b in FUND_BRANDS}
+
+
+async def fetch_fund_codes(rest: KiwoomRest) -> set[str]:
+    """ka10099 종목정보 리스트에서 ETF·ETN 종목코드를 모은다. 하루 한 번."""
+    codes: set[str] = set()
+    for market in FUND_MARKETS:
+        rows = await rest.request("ka10099", "/api/dostk/stkinfo", {"mrkt_tp": market}, "list")
+        codes |= {_code(r.get("code")) for r in rows if r.get("code")}
+    return codes
 
 
 def _code(value) -> str:
@@ -159,16 +173,20 @@ def align_index_scale(now: IndexNow | None, closes: list[float]) -> list[float]:
 # ---------- 수집기 ----------
 
 class FlowCollector:
+    """세 갈래로 나눠 돈다. 1분 갱신(순위·지수·장중 수급)은 다른 조회가 밀려 있어도 늦어지지 않게 따로 돈다.
+    REST 클라이언트의 호출 간격 제한을 함께 쓰므로 전체 호출 속도는 그대로다."""
+
     def __init__(self, rest: KiwoomRest, top_n: int = 100, include_funds: bool = False,
                  clock: Callable[[], datetime] = lambda: datetime.now(KST)):
         self.rest, self.top_n, self.include_funds, self.clock = rest, top_n, include_funds, clock
-        self.day = ""
-        self.sources: dict[str, str] = {}  # 조회 이름 -> 마지막 성공 시각
-        self.failures: dict[str, str] = {}  # 조회 이름 -> 마지막 실패 오류 유형
         self._reset_day("")
 
     def _reset_day(self, day: str) -> None:
         self.day = day
+        self.updated_at: datetime | None = None  # 순위를 마지막으로 모두 받은 시각 = 응답 asOf
+        self.sources: dict[str, str] = {}  # 조회 이름 -> 마지막 성공 시각
+        self.failures: dict[str, str] = {}  # 조회 이름 -> 마지막 실패 오류 유형(성공하면 지움)
+        self.fund_codes: set[str] | None = None
         self.stocks: list[StockNow] = []
         self.themes: dict[str, list[str]] = {}
         self.daily: dict[str, list[DailyBar]] = {}
@@ -177,6 +195,12 @@ class FlowCollector:
         self.brokers: dict[str, Brokers] = {}
         self.index_now: dict[str, IndexNow] = {}
         self.index_daily: dict[str, list[float]] = {}
+
+    def _roll_day(self) -> str:
+        today = self.clock().strftime("%Y%m%d")
+        if today != self.day:
+            self._reset_day(today)
+        return today
 
     async def _try(self, name: str, coro):
         try:
@@ -191,92 +215,130 @@ class FlowCollector:
         self.failures.pop(name, None)
         return result
 
+    def _is_fund(self, s: StockNow) -> bool:
+        if self.fund_codes is not None:
+            return s.code in self.fund_codes
+        return looks_like_fund(s.name)
+
     async def refresh_fast(self) -> None:
-        now = self.clock()
-        today = now.strftime("%Y%m%d")
-        if today != self.day:
-            self._reset_day(today)
-        merged = []
+        today = self._roll_day()
+        if self.fund_codes is None and not self.include_funds:
+            self.fund_codes = await self._try("fundList", fetch_fund_codes(self.rest))
+        merged, complete = [], True
         for market in (KOSPI, KOSDAQ):
             rows = await self._try(f"top:{market}", fetch_top(self.rest, market, self.top_n * 2))
-            if rows is None:  # 실패 시 그 시장은 직전 값을 쓴다
-                rows = [s for s in self.stocks if s.market == market]
-            merged += [s for s in rows if self.include_funds or not is_fund(s.name)]
+            if rows is None:  # 실패한 시장은 직전 값을 쓰고, asOf는 갱신하지 않는다
+                rows, complete = [s for s in self.stocks if s.market == market], False
+            merged += [s for s in rows if self.include_funds or not self._is_fund(s)]
         merged.sort(key=lambda s: -s.amount_m)
         self.stocks = [StockNow(s.code, s.name, s.market, i + 1, s.price, s.change, s.amount_m)
                        for i, s in enumerate(merged[: self.top_n])]
+        if complete:
+            self.updated_at = self.clock()
         for market in (KOSPI, KOSDAQ):
             idx = await self._try(f"index:{market}", fetch_index_now(self.rest, market))
             if idx:
                 self.index_now[market] = idx
-        flows = {}
+        # 조회에 성공한 원천은 응답에 없는 종목을 None(결측)으로 바꾸고, 실패한 원천은 직전 값을 유지한다.
+        # 유지된 값인지는 failures와 sources의 마지막 성공 시각으로 구분한다.
+        flows: dict[str, dict[str, float]] = {}
         for field_name, invsr in INVESTOR_CODES.items():
             got = await self._try(f"investor:{field_name}", fetch_intraday(self.rest, invsr))
             if got is not None:
                 flows[field_name] = got
-        program = {}
+        program: dict[str, float] = {}
+        program_ok = True
         for market in (KOSPI, KOSDAQ):
             got = await self._try(f"program:{market}", fetch_program(self.rest, market, today))
-            if got is not None:
+            if got is None:
+                program_ok = False
+            else:
                 program.update(got)
+        intraday = {}
         for s in self.stocks:
             old = self.intraday.get(s.code, IntradayFlow())
-            self.intraday[s.code] = IntradayFlow(
-                **{f: flows[f].get(s.code, getattr(old, f)) if f in flows else getattr(old, f)
-                   for f in INVESTOR_CODES},
-                program_m=program.get(s.code, old.program_m),
-            )
+            values = {f: (flows[f].get(s.code) if f in flows else getattr(old, f)) for f in INVESTOR_CODES}
+            prog = program.get(s.code) if program_ok else program.get(s.code, old.program_m)
+            intraday[s.code] = IntradayFlow(**values, program_m=prog)
+        self.intraday = intraday
 
-    async def refresh_history(self) -> None:
-        """새로 순위에 든 종목의 테마·60일 일봉·60일 투자자 순매수와 지수 일봉을 하루 한 번 받는다."""
+    async def refresh_history(self) -> bool:
+        """새로 순위에 든 종목의 테마·60일 일봉·60일 투자자 순매수와 지수 일봉을 하루 한 번 받는다.
+        받을 것이 남아 있었으면 True."""
+        self._roll_day()
+        did = False
         for market in (KOSPI, KOSDAQ):
             if market not in self.index_daily:
+                did = True
                 closes = await self._try(f"indexDaily:{market}", fetch_index_daily(self.rest, market, self.day))
                 if closes is not None:
                     self.index_daily[market] = closes
         for s in list(self.stocks):
-            if s.code not in self.themes:
-                got = await self._try("themes", fetch_themes(self.rest, s.code))
-                if got is not None:
-                    self.themes[s.code] = got
-            if s.code not in self.daily:
-                got = await self._try("daily", fetch_daily(self.rest, s.code, self.day))
-                if got is not None:
-                    self.daily[s.code] = got
-            if s.code not in self.investors:
-                got = await self._try("investors60", fetch_investors(self.rest, s.code, self.day))
-                if got is not None:
-                    self.investors[s.code] = got
+            for cache, name, fetch in (
+                (self.themes, "themes", lambda c: fetch_themes(self.rest, c)),
+                (self.daily, "daily", lambda c: fetch_daily(self.rest, c, self.day)),
+                (self.investors, "investors60", lambda c: fetch_investors(self.rest, c, self.day)),
+            ):
+                if s.code not in cache:
+                    did = True
+                    got = await self._try(name, fetch(s.code))
+                    if got is not None:
+                        cache[s.code] = got
+        return did
 
     async def refresh_brokers(self) -> None:
+        self._roll_day()
+        current = {s.code for s in self.stocks}
         for s in list(self.stocks):
             got = await self._try("brokers", fetch_brokers(self.rest, s.code))
             if got is not None:
                 self.brokers[s.code] = got
+        for code in list(self.brokers):  # 순위에서 빠진 종목의 거래원은 버린다
+            if code not in current:
+                del self.brokers[code]
 
-    async def run(self, stop: asyncio.Event) -> None:
-        next_brokers = datetime.min.replace(tzinfo=KST)
+    async def _loop(self, stop: asyncio.Event, step, interval: Callable[[datetime], float]) -> None:
         while not stop.is_set():
             started = self.clock()
-            await self.refresh_fast()
-            await self.refresh_history()
-            if self.clock() >= next_brokers:
-                await self.refresh_brokers()
-                next_brokers = self.clock() + timedelta(seconds=BROKER_SECONDS)
-            interval = FAST_SECONDS if in_session(started) else IDLE_SECONDS
-            wait = interval - (self.clock() - started).total_seconds()
             try:
-                await asyncio.wait_for(stop.wait(), max(wait, 1))
+                await step()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # 한 갈래가 죽어도 나머지는 돈다
+                self.failures["loop"] = type(e).__name__
+                log.warning("flow 갱신 실패 type=%s", type(e).__name__)
+            wait = interval(started) - (self.clock() - started).total_seconds()
+            try:
+                await asyncio.wait_for(stop.wait(), max(wait, MIN_WAIT))
             except asyncio.TimeoutError:
                 pass
 
+    async def run(self, stop: asyncio.Event) -> None:
+        def fast(ts):
+            return FAST_SECONDS if in_session(ts) else IDLE_SECONDS
+
+        async def history():
+            # 남은 것이 있으면 곧바로 다음 차례, 없으면 잠시 쉰다
+            self._history_pending = await self.refresh_history()
+
+        self._history_pending = True
+        await asyncio.gather(
+            self._loop(stop, self.refresh_fast, fast),
+            self._loop(stop, history, lambda ts: 5 if self._history_pending else 30),
+            self._loop(stop, self.refresh_brokers,
+                       lambda ts: BROKER_SECONDS if in_session(ts) else IDLE_SECONDS),
+        )
+
     def snapshot(self) -> dict:
-        if not self.stocks:
+        if not self.stocks or self.updated_at is None:
             raise NotReady("거래대금 상위 종목을 불러오는 중입니다")
         index_daily = {m: align_index_scale(self.index_now.get(m), c) for m, c in self.index_daily.items()}
-        body = build(MarketInput(self.clock(), self.stocks, self.themes, self.intraday, self.brokers,
+        body = build(MarketInput(self.updated_at, self.stocks, self.themes, self.intraday, self.brokers,
                                  self.daily, self.investors, self.index_now, index_daily))
-        body["session"] = session_label(self.clock())
+        now = self.clock()
+        body["generatedAt"] = now.isoformat(timespec="seconds")
+        body["session"] = session_label(now)
+        body["fundFilter"] = "off" if self.include_funds else ("list" if self.fund_codes is not None else "name")
         body["sources"] = dict(sorted(self.sources.items()))
         body["failures"] = dict(sorted(self.failures.items()))
         return body

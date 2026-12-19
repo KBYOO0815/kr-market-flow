@@ -114,10 +114,10 @@ def trend(price: float, bars: list[DailyBar], window: int = 60) -> dict | None:
     if len(bars) < 5 or price <= 0:
         return None
     closes = [b.close for b in bars]
-    high = max(max(b.high for b in bars), price)
-    low = min(min(b.low for b in bars if b.low > 0), price)
+    full = len(bars) >= window  # 기간이 모자라면 60일 지표는 계산하지 않는다
 
     def ret(n):
+        """n거래일 전 종가 대비 수익률. 일봉이 n개 미만이면 None."""
         return pct(price, closes[-n]) if len(closes) >= n else None
 
     def ma(n):
@@ -127,18 +127,25 @@ def trend(price: float, bars: list[DailyBar], window: int = 60) -> dict | None:
         return sum(sample) / len(sample)
 
     ma20, ma60 = ma(20), ma(window)
-    if ma20 and ma60 and price > ma20 > ma60:
+    if not (ma20 and ma60):
+        label = None  # 이동평균을 낼 만큼 일봉이 없으면 판정하지 않는다
+    elif price > ma20 > ma60:
         label = "상승"
-    elif ma20 and ma60 and price < ma20 < ma60:
+    elif price < ma20 < ma60:
         label = "하락"
     else:
         label = "횡보"
+    position = None
+    if full:
+        high = max(max(b.high for b in bars), price)
+        low = min(min(b.low for b in bars if b.low > 0), price)
+        position = round((price - low) / (high - low), 2) if high > low else None  # 0=기간 최저, 1=최고
     return {
         "days": len(bars),
         "return5": ret(5),
         "return20": ret(20),
-        "return60": pct(price, closes[0]),
-        "position": round((price - low) / (high - low), 2) if high > low else None,  # 0=기간 최저, 1=최고
+        "return60": ret(window),
+        "position": position,
         "ma20Gap": pct(price, ma20) if ma20 else None,
         "ma60Gap": pct(price, ma60) if ma60 else None,
         "label": label,
@@ -151,6 +158,9 @@ def investor_sums(days: list[InvestorDay], windows=(5, 20, 60)) -> dict | None:
         return None
     out = {}
     for n in windows:
+        if len(days) < n:
+            out[f"d{n}"] = None  # 기간이 모자라면 합계를 내지 않는다
+            continue
         sample = days[-n:]
         sums = {
             "foreign": eok(sum(d.foreign_m for d in sample)),
@@ -209,7 +219,7 @@ def index_view(now: IndexNow | None, closes: list[float]) -> dict | None:
         "value": round(now.value, 2),
         "change": round(now.change, 2),
         "return20": pct(now.value, closes[-20]) if len(closes) >= 20 else None,
-        "return60": pct(now.value, closes[0]) if closes else None,
+        "return60": pct(now.value, closes[-60]) if len(closes) >= 60 else None,
     }
 
 
@@ -260,8 +270,12 @@ def build(inp: MarketInput) -> dict:
         amount = sum(r["amount"] for r in rows)
         flows = {k: _sum(r["today"][k] for r in rows) for k in (*INVESTORS, "program", "foreignBroker")}
         flows.update(leaders({k: flows[k] for k in INVESTORS}))
-        flow60 = {k: _sum((r["investors"] or {}).get("d60", {}).get(k) for r in rows) for k in INVESTORS}
+        # 60일치가 모두 있는 종목만 더한다. count는 합계에 들어간 종목 수.
+        full60 = [r["investors"]["d60"] for r in rows if (r["investors"] or {}).get("d60")]
+        flow60 = {k: _sum(d[k] for d in full60) for k in INVESTORS}
         flow60.update(leaders(flow60))
+        flow60["count"] = len(full60)
+        returns60 = [r["trend"]["return60"] for r in rows if r["trend"] and r["trend"]["return60"] is not None]
         weighted = sum(r["change"] * r["amount"] for r in rows) / amount if amount else None
         themes.append({
             "name": name,
@@ -273,7 +287,8 @@ def build(inp: MarketInput) -> dict:
             "weightedChange": round(weighted, 2) if weighted is not None else None,
             "today": flows,
             "flow60": flow60,
-            "return60": _avg((r["trend"] or {}).get("return60") for r in rows),
+            "return60": _avg(returns60),
+            "return60Count": len(returns60),
             "vsIndexToday": _avg((r["vsIndex"] or {}).get("today") for r in rows),
             "strongerCount": sum(1 for r in rows if (r["vsIndex"] or {}).get("stronger")),
         })
